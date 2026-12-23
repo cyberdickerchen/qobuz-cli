@@ -6,14 +6,18 @@ Enhanced with stdin URL processing support.
 import asyncio
 import logging
 import os
+import signal
 import sys
 import time
+from contextlib import suppress
 from enum import StrEnum
 from pathlib import Path
 
+import aiohttp
 import typer
 from rich.console import Console
 from rich.logging import RichHandler
+from rich.markup import escape
 
 from qobuz_cli import __version__
 from qobuz_cli.api.client import QobuzAPIClient
@@ -22,6 +26,7 @@ from qobuz_cli.exceptions import QobuzCliError
 from qobuz_cli.media.downloader import close_connection_pool
 from qobuz_cli.storage.archive import TrackArchive
 from qobuz_cli.storage.config_manager import ConfigManager
+from qobuz_cli.utils.formatting import describe_error
 from qobuz_cli.web.bundle_fetcher import BundleFetcher
 
 from .formatters import (
@@ -149,6 +154,7 @@ def main_callback(
             )
             raise typer.Exit(code=1)
         config_manager = ConfigManager(CONFIG_FILE)
+        config_manager._parser.read(CONFIG_FILE, encoding="utf-8")
         config_data = config_manager._get_config_as_dict()
         print_config(CONFIG_FILE, config_data)
         raise typer.Exit()
@@ -220,7 +226,8 @@ def init(
         console.print("[green]✓ Using token authentication.[/green]")
 
         config_manager = ConfigManager(CONFIG_FILE)
-        config_manager.save_new_config(settings)
+        # A new token must not reset quality, output template and so on.
+        config_manager.save_new_config({**config_manager.read_settings(), **settings})
         console.print(
             f"\n[bold green]✓ Configuration saved to '{CONFIG_FILE}'[/bold green]"
         )
@@ -413,6 +420,11 @@ def download_command(
         duration = 0
         progress_stats = None
 
+        # "systemctl stop" and "kill" clean up like Ctrl-C does.
+        task = asyncio.current_task()
+        with suppress(NotImplementedError, RuntimeError, ValueError):
+            asyncio.get_running_loop().add_signal_handler(signal.SIGTERM, task.cancel)
+
         dry_run_mode = cli_options.get("dry_run", False)
 
         async with ProgressManager(
@@ -445,17 +457,23 @@ def download_command(
                 try:
                     await manager.execute_downloads()
                 except Exception as e:
-                    log.error(f"[red]Error during downloads: {e}[/red]", exc_info=True)
+                    manager.stats.items_failed += 1
+                    log.error(f"[red]Error during downloads: {describe_error(e)}[/red]")
+                    log.debug("Full traceback:", exc_info=True)
 
                 duration = time.monotonic() - start_time
                 progress_stats = progress_manager.get_statistics()
 
             except QobuzCliError as e:
-                console.print(f"[bold red]Error: {e}[/bold red]")
+                console.print(
+                    f"[bold red]Error: {escape(describe_error(e))}[/bold red]"
+                )
                 raise typer.Exit(code=1) from e
             except Exception as e:
-                console.print(f"[bold red]Unexpected error: {e}[/bold red]")
-                log.debug("Full traceback:", exc_info=True)
+                message = escape(describe_error(e))
+                console.print(f"[bold red]Unexpected error: {message}[/bold red]")
+                if not isinstance(e, aiohttp.ClientError):  # its text has the full URL
+                    log.debug("Full traceback:", exc_info=True)
                 raise typer.Exit(code=1) from e
             finally:
                 await close_connection_pool()
@@ -466,6 +484,8 @@ def download_command(
             print_summary_panel(manager.stats, duration, progress_stats)
             if not manager.config.dry_run:
                 manager.save_session_stats()
+            if manager.stats.has_failures:
+                raise typer.Exit(code=1)
 
     asyncio.run(_download_async())
 

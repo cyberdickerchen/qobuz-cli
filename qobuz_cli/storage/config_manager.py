@@ -4,8 +4,10 @@ Manages loading, validation, and migration of the INI configuration file.
 
 import configparser
 import logging
+import os
+from contextlib import suppress
 from pathlib import Path
-from typing import Any
+from typing import Any, TextIO
 
 from pydantic import ValidationError
 
@@ -23,6 +25,14 @@ DEFAULT_OUTPUT_TEMPLATE = (
 API_TO_USER_QUALITY = {
     v: k for k, v in QUALITY_MAP.items() if isinstance(k, int) and k <= 4
 }
+
+
+def _open_private(path: Path) -> TextIO:
+    """Opens a file for writing that only its owner can read (it holds the token)."""
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    # The mode above only applies to new files; tighten existing ones as well.
+    path.chmod(0o600)
+    return os.fdopen(fd, "w", encoding="utf-8")
 
 
 class ConfigManager:
@@ -52,10 +62,20 @@ class ConfigManager:
                 "Please run 'qobuz-cli init' first."
             )
 
+        # Files written by older versions are readable by everyone.
+        with suppress(OSError):
+            self.config_file_path.chmod(0o600)
+
         try:
-            self._parser.read(self.config_file_path)
-        except configparser.Error as e:
-            raise ConfigurationError(f"Error parsing configuration file: {e}") from e
+            self._parser.read(self.config_file_path, encoding="utf-8")
+        except (configparser.Error, UnicodeDecodeError) as e:
+            # The parser's own message quotes the line, which may hold the token.
+            lines = [str(number) for number, _ in getattr(e, "errors", [])]
+            lines = lines or [str(getattr(e, "lineno", "?"))]
+            raise ConfigurationError(
+                f"The configuration file '{self.config_file_path}' can't be read "
+                f"(line {', '.join(lines)})."
+            ) from None
 
         if self._migrate_if_needed():
             log.info(
@@ -99,6 +119,8 @@ class ConfigManager:
             if key == "quality":
                 # Translate internal API code back to user code for saving
                 user_code = API_TO_USER_QUALITY.get(value, 2)
+                if value in API_TO_USER_QUALITY.values():  # is a user code already
+                    user_code = value
                 config["DEFAULT"][key] = str(user_code)
             elif isinstance(value, bool):
                 config["DEFAULT"][key] = "true" if value else "false"
@@ -112,10 +134,19 @@ class ConfigManager:
 
         try:
             self.config_file_path.parent.mkdir(parents=True, exist_ok=True)
-            with self.config_file_path.open("w", encoding="utf-8") as configfile:
+            with _open_private(self.config_file_path) as configfile:
                 config.write(configfile)
         except OSError as e:
             raise ConfigurationError(f"Failed to save configuration file: {e}") from e
+
+    def read_settings(self) -> dict[str, Any]:
+        """Returns the settings of an existing config file; empty if unreadable."""
+        try:
+            if not self._parser.read(self.config_file_path, encoding="utf-8"):
+                return {}
+            return self._get_config_as_dict()
+        except (configparser.Error, UnicodeDecodeError, ValueError):
+            return {}
 
     def _get_config_as_dict(self) -> dict[str, Any]:
         """Reads the 'DEFAULT' section of the INI file into a dictionary."""
@@ -181,7 +212,7 @@ class ConfigManager:
 
         if needs_saving:
             try:
-                with self.config_file_path.open("w", encoding="utf-8") as f:
+                with _open_private(self.config_file_path) as f:
                     self._parser.write(f)
             except OSError as e:
                 log.error(f"Could not save migrated configuration file: {e}")

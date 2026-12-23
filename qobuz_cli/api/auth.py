@@ -54,10 +54,7 @@ class QobuzAuthenticator:
 
         try:
             user_info = await self._api_client.api_call("user/get")
-            log.info(
-                "Successfully authenticated as: "
-                f"{user_info.get('email', 'Unknown User')}"
-            )
+            log.info("Successfully authenticated.")
 
             if not user_info.get("credential", {}).get("parameters"):
                 raise IneligibleAccountError(
@@ -116,6 +113,10 @@ class QobuzAuthenticator:
 
         Returns:
             True if the secret is valid, False otherwise.
+
+        Raises:
+            aiohttp.ClientError, TimeoutError: If the answer says nothing about
+            the secret, because Qobuz can't be reached or is down.
         """
         try:
             await self._api_client.api_call(
@@ -125,15 +126,13 @@ class QobuzAuthenticator:
         except InvalidAppSecretError:
             # HTTP 400: Qobuz explicitly rejected the signature — bad secret.
             return False
-        except aiohttp.ClientResponseError:
-            # Non-400 HTTP error (e.g. 404 track removed, 403 subscription).
+        except aiohttp.ClientResponseError as e:
+            if not 400 <= e.status < 500 or e.status == 429:
+                raise
+            # Another 4xx error (e.g. 404 track removed, 403 subscription).
             # The signed request was accepted; the secret itself is valid.
             log.debug(
                 "Secret test received a non-400 HTTP error; "
                 "signature was accepted — treating secret as valid."
             )
             return True
-        except aiohttp.ClientError:
-            # Network-level failure — cannot determine validity.
-            log.debug("Secret test failed due to a network error.")
-            return False

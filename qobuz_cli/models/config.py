@@ -122,6 +122,7 @@ class DownloadConfig(BaseModel):
     model_config = ConfigDict(
         validate_assignment=True,
         str_strip_whitespace=True,
+        hide_input_in_errors=True,  # the input holds the token
     )
 
     @field_validator("lyrics_mode")
@@ -182,6 +183,7 @@ class DownloadConfig(BaseModel):
             "artist_featuring",
             "albumartist",
             "album",
+            "album_id",
             "year",
             "media_number",
             "ext",

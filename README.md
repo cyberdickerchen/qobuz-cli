@@ -1,7 +1,5 @@
 # qobuz-cli
 
-[![PyPI Version](https://img.shields.io/pypi/v/qobuz-cli.svg)](https://pypi.org/project/qobuz-cli)
-
 A fast, concurrent command-line music downloader for Qobuz.
 
 <img width="2233" height="1226" alt="Screenshot_2025-10-31_15-46-06" src="https://github.com/user-attachments/assets/8de1e460-76ed-4301-a4c2-88f472eb5106" />
@@ -25,18 +23,37 @@ A fast, concurrent command-line music downloader for Qobuz.
 - Path templating for full control over folder and file names, including conditional logic.
 - A `--dry-run` mode, plus reading URL lists from files or standard input.
 
+## About this fork
+
+A maintained copy of [HongYue1/qobuz-cli](https://github.com/HongYue1/qobuz-cli) 0.0.5 with these changes:
+
+- Albums download again when Qobuz leaves some or all tracks out of its album data (since December 2026). Tracks it doesn't name at all are reported as failed.
+- The auth token is sent as a header, so it no longer appears in error messages and logs. The config file is made readable by its owner only.
+- Files that Qobuz marks as 30-second previews are refused instead of being saved as full tracks. A file whose length is clearly below the listed one gives a warning.
+- Two tracks of a run never write to the same file; a clash is reported as failed. So is an album whose folder already holds another edition (told by its barcode); add the new placeholder `{album_id}` to the output template to keep both. A track requested twice is downloaded once.
+- Broken or interrupted downloads (audio, cover, booklet) are not saved under their final name, where later runs would skip them. The audio itself is not decoded to check it.
+- Large box sets no longer fail when Qobuz answers slowly, and an outage of up to about 10 minutes is waited out. If Qobuz or its download server answers nothing for longer than that, the rest of the queue fails at once.
+- Download links are requested when a track's turn comes, because they expire after an hour. Large box sets used to run into that. If a download keeps failing, it is tried again with a fresh link.
+- In folder and file names, `{album}` includes the edition (e.g. "Deluxe Edition") when Qobuz lists one. Albums downloaded earlier without it are therefore downloaded again into a new folder, unless you use `--archive`. The album tag is unchanged.
+- The summary shows failed albums and links, and `qcli download` exits with 1 if a requested track, album or link could not be downloaded, or if Qobuz lists fewer items than it announces. A cover or booklet that can't be fetched is a warning (an error with `--booklet-only`), and so is an album without a booklet in that mode; tracks skipped by `--no-fallback` and Last.fm songs not found on Qobuz don't count.
+- `--booklet-only` no longer marks the album's tracks as downloaded in the archive.
+- `qcli init` with a new token keeps all other settings. Being offline is no longer reported as invalid app secrets.
+- The summary shows how many lyrics lookups failed (songs without lyrics don't count), and a lyrics service that is down no longer slows down every track.
+- Label folders are named after the label. With an output template that puts several albums in one folder, `--embed-art` embeds each track's own album cover.
+- Error messages no longer contain the signed file links.
+- Artist names with a comma ("Earth, Wind & Fire", "Choir of King's College, Cambridge") are no longer cut at the comma in the artist tag.
+- `--albums-only` applies to discographies only, not to an album linked directly.
+- One unavailable album no longer stops an artist or label download.
+- `--smart` keeps works apart that differ by number, volume or key (Symphony No. 5 and No. 6, Vol. 1 and Vol. 2). It goes by the requested artist, no longer by the credit of the first album listed. It still compares titles, so check the result for classical artists.
+- Names too long for the file system are shortened, and empty metadata fields no longer cause failures.
+
 ## Installation
 
-`qobuz-cli` is on PyPI:
+This fork is not on PyPI (`pip install qobuz-cli` gives you the original). It installs as `qobuz-cli-fork` with the same commands, `qcli` and `qobuz-cli`, so remove the original **first** (removing it afterwards deletes files of the fork):
 
 ```bash
-pip install qobuz-cli
-```
-
-or
-
-```bash
-uv pip install qobuz-cli
+pip uninstall qobuz-cli
+pip install git+https://github.com/cyberdickerchen/qobuz-cli
 ```
 
 ## Getting Started
@@ -171,8 +188,8 @@ qcli download --replaygain https://play.qobuz.com/album/abc123def456
 ### File and artwork options
 
 ```bash
-# Embed cover art in each file and skip the separate cover.jpg
-qcli download --embed-art --no-cover https://play.qobuz.com/album/abc123def456
+# Embed cover art in each file
+qcli download --embed-art https://play.qobuz.com/album/abc123def456
 
 # Download cover art at its original resolution instead of 600x600
 qcli download --og-cover https://play.qobuz.com/album/abc123def456

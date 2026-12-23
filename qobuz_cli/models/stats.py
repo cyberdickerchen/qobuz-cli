@@ -17,10 +17,17 @@ class DownloadStats:
     tracks_skipped_quality: int = 0
     tracks_downgraded: int = 0
     tracks_failed: int = 0
+    lyrics_failed: int = 0  # lookups that failed, not songs without lyrics
+    items_failed: int = 0  # URLs or albums that failed as a whole
     total_size_downloaded: int = 0
     dry_run: bool = False
     albums_processed: set[str] = field(default_factory=set)
     albums_skipped: int = 0
+
+    @property
+    def has_failures(self) -> bool:
+        """True if anything that was asked for could not be downloaded."""
+        return bool(self.tracks_failed or self.items_failed or self.albums_skipped)
 
     # Real-time speed calculation fields
     current_speed_bps: float = 0.0

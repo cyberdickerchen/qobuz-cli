@@ -5,6 +5,7 @@ Handles parsing of Qobuz metadata and writing it as tags to media files.
 import contextlib
 import logging
 import re
+from collections.abc import Iterable
 from pathlib import Path
 from typing import Any, ClassVar
 
@@ -20,6 +21,20 @@ log = logging.getLogger(__name__)
 COPYRIGHT, PHON_COPYRIGHT = "\u00a9", "\u2117"
 # 2^(24 bit) - 1 = 16777215 bytes, max size for a FLAC metadata block
 FLAC_MAX_BLOCKSIZE = 16777215  # ~16.7MB
+
+
+def get_known_names(
+    track_meta: dict[str, Any], album_meta: dict[str, Any]
+) -> list[str | None]:
+    """Collects the names that Qobuz gives in fields of their own."""
+    sources = [
+        track_meta.get("performer"),
+        track_meta.get("composer"),
+        album_meta.get("artist"),
+        album_meta.get("composer"),
+        *(album_meta.get("artists") or []),
+    ]
+    return [source.get("name") for source in sources if source]
 
 
 class PerformersParser:
@@ -43,8 +58,25 @@ class PerformersParser:
         "musicpublisher": "Publisher",
     }
 
-    def __init__(self, performers_string: str | None, track_title: str | None = None):
+    def __init__(
+        self,
+        performers_string: str | None,
+        track_title: str | None = None,
+        known_names: Iterable[str | None] = (),
+    ):
+        """
+        ``known_names`` are names from other fields. The performers string separates
+        names and roles by commas, so a name with a comma ("Earth, Wind & Fire") is
+        only recognised with their help.
+        """
+        # Longest first: "Crosby, Stills, Nash & Young" before "Crosby, Stills".
+        self._known_names = sorted(
+            {name for name in known_names if name and "," in name},
+            key=len,
+            reverse=True,
+        )
         self._performers: dict[str, list[str]] = {}
+        self._names: set[str] = set()
         if performers_string:
             self._parse_string(performers_string)
         if track_title:
@@ -53,12 +85,15 @@ class PerformersParser:
     def _parse_string(self, performers_string: str):
         person_to_roles: dict[str, list[str]] = {}
         for person_chunk in performers_string.split(" - "):
-            parts = [p.strip() for p in person_chunk.split(",")]
+            chunk = person_chunk.strip()
+            name = next((n for n in self._known_names if chunk.startswith(f"{n},")), "")
+            parts = [p.strip() for p in chunk[len(name) :].split(",")]
             if len(parts) < 2:
                 continue
-            name, roles = parts[0], parts[1:]
+            name, roles = name or parts[0], parts[1:]
             if name:
                 person_to_roles[name] = roles
+                self._names.add(name.casefold())
 
         for name, roles in person_to_roles.items():
             for role_raw in roles:
@@ -70,16 +105,26 @@ class PerformersParser:
 
     def _parse_title(self, title: str):
         """Extracts featured artists from the title and adds them to the parser."""
-        match = re.search(r"\((?:feat|ft|with)\.?\s+(.*?)\)", title, re.IGNORECASE)
+        match = re.search(r"\((feat|ft|with)\.?\s+(.*?)\)", title, re.IGNORECASE)
         if not match:
             return
 
-        artists_str = match.group(1)
+        artists_str = match.group(2)
         featured_artists = [
             artist.strip()
             for artist in re.split(r"\s*[,&]\s*|\s+and\s+", artists_str)
             if artist.strip()
         ]
+        whole_name = artists_str.strip()
+        if whole_name.casefold() in self._names or whole_name in self._known_names:
+            featured_artists = [whole_name]
+        # "With" also starts ordinary words: "Love Me (With All Your Heart)".
+        if match.group(1).lower() == "with":
+            featured_artists = [
+                artist
+                for artist in featured_artists
+                if artist.casefold() in self._names
+            ]
 
         current_featured = self._performers.setdefault("Featured", [])
         for artist in featured_artists:
@@ -127,12 +172,18 @@ class Tagger:
         track_meta: dict[str, Any],
         album_meta: dict[str, Any],
         is_mp3: bool,
+        cover_path: str | None = None,
     ) -> bool:
+        """
+        Tags a file and gives it its final name. ``cover_path`` is the picture to
+        embed, by default the cover.jpg next to the file.
+        """
+        cover_path = cover_path or str(Path(final_file_path).with_name("cover.jpg"))
         try:
             if is_mp3:
-                self._tag_mp3(temp_file_path, final_file_path, track_meta, album_meta)
+                self._tag_mp3(temp_file_path, cover_path, track_meta, album_meta)
             else:
-                self._tag_flac(temp_file_path, final_file_path, track_meta, album_meta)
+                self._tag_flac(temp_file_path, cover_path, track_meta, album_meta)
 
             Path(temp_file_path).rename(final_file_path)
             return True
@@ -147,10 +198,14 @@ class Tagger:
         self, track_meta: dict[str, Any], album_meta: dict[str, Any]
     ) -> dict[str, Any]:
         """Gathers and formats tags common to both MP3 and FLAC."""
-        parser = PerformersParser(track_meta.get("performers"), track_meta.get("title"))
+        parser = PerformersParser(
+            track_meta.get("performers"),
+            track_meta.get("title"),
+            get_known_names(track_meta, album_meta),
+        )
 
         main_artists = parser.get_primary_artists() or [
-            track_meta.get("performer", {}).get("name", "Unknown Artist")
+            (track_meta.get("performer") or {}).get("name") or "Unknown Artist"
         ]
         featured_artists = parser.get_performers_by_role("Featured")
         all_artists = list(dict.fromkeys(main_artists + featured_artists))
@@ -167,7 +222,8 @@ class Tagger:
             "title": get_track_title(track_meta),
             "album": album_meta.get("title", "Unknown Album"),
             "artist": all_artists,
-            "albumartist": album_meta.get("artist", {}).get("name", "Unknown Artist"),
+            "albumartist": (album_meta.get("artist") or {}).get("name")
+            or "Unknown Artist",
             "tracknumber": str(track_meta.get("track_number", 0)),
             "tracktotal": str(album_meta.get("tracks_count", 0)),
             "discnumber": str(track_meta.get("media_number", 1)),
@@ -175,7 +231,7 @@ class Tagger:
             "date": album_meta.get("release_date_original", ""),
             "isrc": track_meta.get("isrc"),
             "genre": list(dict.fromkeys(g.capitalize() for g in genres if g)),
-            "label": album_meta.get("label", {}).get("name"),
+            "label": (album_meta.get("label") or {}).get("name"),
             "barcode": album_meta.get("upc"),
             "copyright": copyright_str.replace("(P)", PHON_COPYRIGHT).replace(
                 "(C)", COPYRIGHT
@@ -183,12 +239,12 @@ class Tagger:
             if copyright_str
             else None,
             "composer": parser.get_performers_by_role("Composer")
-            or [track_meta.get("composer", {}).get("name")],
+            or [(track_meta.get("composer") or {}).get("name")],
             "producer": parser.get_performers_by_role("Producer"),
         }
 
     def _tag_flac(
-        self, temp_path: str, final_path: str, track_meta: dict, album_meta: dict
+        self, temp_path: str, cover_path: str, track_meta: dict, album_meta: dict
     ):
         audio = FLAC(temp_path)
         tags = self._get_common_tags(track_meta, album_meta)
@@ -208,12 +264,12 @@ class Tagger:
                 audio[rg_key] = [rg_val]
 
         if self.embed_art:
-            self._embed_flac_cover(str(Path(final_path).parent), audio)
+            self._embed_flac_cover(Path(cover_path), audio)
 
         audio.save()
 
     def _tag_mp3(
-        self, temp_path: str, final_path: str, track_meta: dict, album_meta: dict
+        self, temp_path: str, cover_path: str, track_meta: dict, album_meta: dict
     ):
         try:
             audio = id3.ID3(temp_path)
@@ -254,12 +310,11 @@ class Tagger:
                 audio.add(id3.TXXX(encoding=3, desc=rg_key, text=rg_val))
 
         if self.embed_art:
-            self._embed_mp3_cover(str(Path(final_path).parent), audio)
+            self._embed_mp3_cover(Path(cover_path), audio)
 
         audio.save(filename=temp_path, v2_version=3)
 
-    def _embed_flac_cover(self, directory: str, audio: FLAC):
-        cover_path = Path(directory) / "cover.jpg"
+    def _embed_flac_cover(self, cover_path: Path, audio: FLAC):
         if not cover_path.is_file():
             return
         if cover_path.stat().st_size > FLAC_MAX_BLOCKSIZE:
@@ -276,8 +331,7 @@ class Tagger:
         audio.clear_pictures()
         audio.add_picture(pic)
 
-    def _embed_mp3_cover(self, directory: str, audio: id3.ID3):
-        cover_path = Path(directory) / "cover.jpg"
+    def _embed_mp3_cover(self, cover_path: Path, audio: id3.ID3):
         if not cover_path.is_file():
             return
 

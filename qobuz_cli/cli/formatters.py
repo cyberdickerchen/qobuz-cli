@@ -163,7 +163,7 @@ def print_summary_panel(
 
     # Main statistics table
     stats_table = Table(show_header=False, box=None, padding=(0, 2))
-    stats_table.add_column(style="bold cyan", justify="right", width=20)
+    stats_table.add_column(style="bold cyan", justify="right", width=22)
     stats_table.add_column(style="white", justify="left")
 
     # Success metrics
@@ -199,9 +199,19 @@ def print_summary_panel(
             "⚠ Albums Not Available:", f"[yellow]{stats.albums_skipped}[/yellow]"
         )
 
+    if stats.lyrics_failed > 0:
+        stats_table.add_row(
+            "⚠ Lyrics not fetched:", f"[yellow]{stats.lyrics_failed}[/yellow]"
+        )
+
     # Failure metrics
     if stats.tracks_failed > 0:
         stats_table.add_row("✗ Failed:", f"[bold red]{stats.tracks_failed}[/bold red]")
+
+    if stats.items_failed > 0:
+        stats_table.add_row(
+            "✗ Albums/links failed:", f"[bold red]{stats.items_failed}[/bold red]"
+        )
 
     stats_table.add_row("", "")  # Spacer
 
@@ -242,6 +252,9 @@ def print_summary_panel(
     if stats.dry_run:
         title = "🔍 [bold]Dry Run Summary[/bold]"
         border_color = "yellow"
+    elif stats.has_failures:
+        title = "⚠ [bold]Finished, but not everything was downloaded[/bold]"
+        border_color = "red"
     else:
         title = "🎵 [bold]Download Complete![/bold]"
         border_color = "green"
@@ -312,7 +325,12 @@ def print_output_template_help():
     # Album Placeholders
     ph_table.add_section()
     ph_table.add_row("[bold]-- Album --[/bold]")
-    ph_table.add_row("{album}", "Title of the album.", "'The Album'")
+    ph_table.add_row(
+        "{album}", "Title of the album, with its edition.", "'The Album (Deluxe)'"
+    )
+    ph_table.add_row(
+        "{album_id}", "Qobuz's ID; tells equal editions apart.", "'0724384260958'"
+    )
     ph_table.add_row(
         "{albumartist}", "The primary artist credited for the album.", "'The Main Band'"
     )

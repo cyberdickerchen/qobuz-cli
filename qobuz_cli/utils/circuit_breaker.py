@@ -68,6 +68,20 @@ class CircuitBreaker:
         """Current circuit state."""
         return self._state
 
+    @property
+    def seconds_until_retry(self) -> float:
+        """How long an open circuit keeps blocking requests; 0 if it doesn't."""
+        if self._state != CircuitState.OPEN or self._last_failure_time is None:
+            return 0.0
+        elapsed = time.monotonic() - self._last_failure_time
+        return max(0.0, self.recovery_timeout - elapsed)
+
+    def reset(self) -> None:
+        """Closes the circuit, e.g. when the service turned out to be up."""
+        self._state = CircuitState.CLOSED
+        self._failure_count = 0
+        self._success_count = 0
+
     async def _check_state(self) -> None:
         """Check if circuit should transition from OPEN to HALF_OPEN."""
         if self._state == CircuitState.OPEN:
@@ -76,7 +90,7 @@ class CircuitBreaker:
 
             elapsed = time.monotonic() - self._last_failure_time
             if elapsed >= self.recovery_timeout:
-                log.info(
+                log.debug(
                     f"[yellow]Circuit breaker transitioning to HALF_OPEN "
                     f"(testing recovery after {elapsed:.0f}s)[/yellow]"
                 )
@@ -106,7 +120,7 @@ class CircuitBreaker:
             self._last_failure_time = time.monotonic()
 
             if self._state == CircuitState.HALF_OPEN:
-                log.warning(
+                log.debug(
                     "[yellow]Circuit breaker: Recovery test failed. "
                     "Returning to OPEN state.[/yellow]"
                 )
@@ -116,7 +130,7 @@ class CircuitBreaker:
 
             elif self._state == CircuitState.CLOSED:
                 if self._failure_count >= self.failure_threshold:
-                    log.error(
+                    log.debug(
                         f"[red]✗ Circuit breaker OPENED after "
                         f"{self._failure_count} consecutive failures. "
                         f"Requests blocked for {self.recovery_timeout}s.[/red]"

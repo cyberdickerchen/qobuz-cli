@@ -9,6 +9,8 @@ from pathlib import Path
 from mutagen import File as MutagenFile
 from mutagen import MutagenError
 
+from qobuz_cli.utils.path import limit_component
+
 log = logging.getLogger(__name__)
 
 
@@ -16,7 +18,7 @@ def generate_m3u(playlist_directory: Path) -> bool:
     """
     Generates an M3U playlist file for all audio tracks in a given directory.
     """
-    playlist_name = f"{playlist_directory.name}.m3u"
+    playlist_name = limit_component(f"{playlist_directory.name}.m3u")
     playlist_path = playlist_directory / playlist_name
 
     audio_files = sorted(

@@ -4,8 +4,11 @@ Provides methods for checking the integrity of downloaded media files.
 
 import asyncio
 import logging
+from pathlib import Path
 
+from mutagen import MutagenError
 from mutagen.flac import FLAC, FLACNoHeaderError
+from mutagen.id3 import ID3
 from mutagen.mp3 import MP3, HeaderNotFoundError
 
 log = logging.getLogger(__name__)
@@ -13,6 +16,57 @@ log = logging.getLogger(__name__)
 
 class FileIntegrityChecker:
     """A collection of static methods for validating media file integrity."""
+
+    @staticmethod
+    def read_barcode(filepath: str) -> str | None:
+        """Returns the barcode tag of a file, or None if there is none to read."""
+        try:
+            if filepath.lower().endswith(".mp3"):
+                frame = ID3(filepath).get("TXXX:BARCODE")
+                values = frame.text if frame else []
+            else:
+                values = FLAC(filepath).get("BARCODE", [])
+        except (MutagenError, OSError):
+            return None
+        return str(values[0]) if values else None
+
+    @staticmethod
+    def find_barcode(folder: Path) -> str | None:
+        """Returns the first barcode found in the audio files of a folder."""
+        for path in sorted(folder.rglob("*")):
+            if path.suffix.lower() in {".flac", ".mp3"} and (
+                barcode := FileIntegrityChecker.read_barcode(str(path))
+            ):
+                return barcode
+        return None
+
+    @staticmethod
+    def is_same_barcode(first: str, second: str) -> bool:
+        """Compares barcodes: UPC and EAN of a release differ in leading zeros."""
+        return str(first).lstrip("0") == str(second).lstrip("0")
+
+    @staticmethod
+    def is_same_release(filepath: str, upc: str | None) -> bool:
+        """
+        Tells whether an existing file belongs to the release with this barcode.
+
+        Different editions can map to the same path. Files without a readable
+        barcode get the benefit of the doubt.
+        """
+        barcode = FileIntegrityChecker.read_barcode(filepath)
+        if not upc or not barcode:
+            return True
+        return FileIntegrityChecker.is_same_barcode(barcode, upc)
+
+    @staticmethod
+    def get_duration(filepath: str, is_mp3: bool) -> float:
+        """Returns the playing time in seconds, or 0 if it can't be read."""
+        try:
+            # The type is passed in: temporary files have no telling extension.
+            audio = MP3(filepath) if is_mp3 else FLAC(filepath)
+        except (MutagenError, OSError):
+            return 0.0
+        return audio.info.length if audio.info else 0.0
 
     @staticmethod
     def check_flac(filepath: str) -> bool:

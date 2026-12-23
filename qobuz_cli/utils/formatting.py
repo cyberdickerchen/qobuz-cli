@@ -2,6 +2,7 @@
 Helper functions for formatting data into human-readable strings.
 """
 
+import re
 from typing import Any
 
 
@@ -42,6 +43,14 @@ def get_track_title(track_meta: dict[str, Any]) -> str:
     return title
 
 
+def get_album_title(album_meta: dict[str, Any]) -> str:
+    """Constructs a full album title including its version, if available."""
+    title = album_meta.get("title") or "Unknown Album"
+    if (version := album_meta.get("version")) and version.lower() not in title.lower():
+        title = f"{title} ({version})"
+    return title
+
+
 def extract_artist_name(
     api_response: dict[str, Any], fallback_id: str | None = None
 ) -> str:
@@ -66,3 +75,16 @@ def extract_artist_name(
     ):
         return artist
     return f"Artist ID {fallback_id or api_response.get('id', 'Unknown')}"
+
+
+def describe_error(error: BaseException) -> str:
+    """
+    Describes an error for logs and messages. aiohttp's own text for HTTP errors
+    contains the full URL, which for file links includes their signature.
+    """
+    status = getattr(error, "status", None)
+    if status and hasattr(error, "request_info"):
+        return f"HTTP {status} {getattr(error, 'message', '')}".rstrip()
+    return re.sub(r"(https?://[^\s?'\"]+)\?[^\s'\"]*", r"\1", str(error)) or (
+        type(error).__name__
+    )

@@ -13,12 +13,14 @@ from mutagen.flac import FLAC
 from mutagen.id3 import ID3NoHeaderError
 
 from qobuz_cli.media.downloader import get_connection_pool
+from qobuz_cli.utils.formatting import describe_error
 
 log = logging.getLogger(__name__)
 
 LRCLIB_GET_URL = "https://lrclib.net/api/get"
-LRCLIB_USER_AGENT = "qobuz-cli (https://github.com/HongYue1/qobuz-cli)"
+LRCLIB_USER_AGENT = "qobuz-cli"
 _LYRICS_TIMEOUT = aiohttp.ClientTimeout(total=12)
+_LOOKUP_ERRORS = (aiohttp.ClientError, TimeoutError, ValueError)
 
 
 def extract_lyrics_query(
@@ -38,13 +40,21 @@ def extract_lyrics_query(
     return artist, title, album, duration
 
 
+class LyricsUnavailableError(Exception):
+    """Raised when LRCLIB can't be asked (which says nothing about the lyrics)."""
+
+
 class LyricsProvider:
     """Fetches lyrics from LRCLIB and writes them as tags and/or .lrc files."""
+
+    # Failed lookups in a row after which LRCLIB isn't asked again in this run.
+    MAX_FAILURES = 3
 
     def __init__(self, mode: str = "embed") -> None:
         if mode not in {"embed", "lrc", "both"}:
             mode = "embed"
         self.mode = mode
+        self._failures = 0
         self.embed = mode in ("embed", "both")
         self.write_lrc = mode in ("lrc", "both")
 
@@ -55,7 +65,13 @@ class LyricsProvider:
         track_meta: dict[str, Any],
         album_meta: dict[str, Any],
     ) -> bool:
-        """Fetches lyrics for a track and applies them; True on success."""
+        """
+        Fetches lyrics for a track and applies them; True on success, False if
+        there are none.
+
+        Raises:
+            LyricsUnavailableError: If LRCLIB could not be asked.
+        """
         artist, title, album, duration = extract_lyrics_query(track_meta, album_meta)
         if not artist or not title:
             return False
@@ -69,7 +85,6 @@ class LyricsProvider:
     ) -> tuple[str | None, str | None]:
         """Queries LRCLIB, returning (synced, plain) lyrics if found."""
         session = await get_connection_pool()
-        headers = {"User-Agent": LRCLIB_USER_AGENT}
 
         precise: dict[str, str] = {"artist_name": artist, "track_name": title}
         if album:
@@ -81,25 +96,54 @@ class LyricsProvider:
         if album or duration:
             attempts.append({"artist_name": artist, "track_name": title})
 
+        if self._failures >= self.MAX_FAILURES:
+            raise LyricsUnavailableError("LRCLIB is not answering")
+
         for params in attempts:
             try:
-                async with session.get(
-                    LRCLIB_GET_URL,
-                    params=params,
-                    headers=headers,
-                    timeout=_LYRICS_TIMEOUT,
-                ) as resp:
-                    if resp.status != 200:
-                        continue
-                    data = await resp.json()
-            except (aiohttp.ClientError, TimeoutError, ValueError) as exc:
-                log.debug("LRCLIB request failed for '%s': %s", title, exc)
-                continue
+                data = await self._ask(session, params)
+            except _LOOKUP_ERRORS:
+                try:  # once more: single lookups time out now and then
+                    data = await self._ask(session, params)
+                except _LOOKUP_ERRORS as exc:
+                    self._failures += 1
+                    if self._failures == self.MAX_FAILURES:
+                        log.warning(
+                            "[yellow]⚠ LRCLIB is not answering; the remaining tracks "
+                            "get no lyrics.[/yellow]"
+                        )
+                    raise LyricsUnavailableError(describe_error(exc)) from exc
+            self._failures = 0
             synced = data.get("syncedLyrics") or None
             plain = data.get("plainLyrics") or None
             if synced or plain:
                 return synced, plain
         return None, None
+
+    @staticmethod
+    async def _ask(
+        session: aiohttp.ClientSession, params: dict[str, str]
+    ) -> dict[str, Any]:
+        """Sends one lookup; an empty answer means there is no such song."""
+        for is_last in (False, False, False, False, True):
+            async with session.get(
+                LRCLIB_GET_URL,
+                params=params,
+                headers={"User-Agent": LRCLIB_USER_AGENT},
+                timeout=_LYRICS_TIMEOUT,
+            ) as resp:
+                if resp.status == 429 and not is_last:
+                    # Asked too fast (about 25 lookups in a row); it says how long
+                    # to wait, usually a second.
+                    seconds = resp.headers.get("Retry-After", "")
+                    pause = min(int(seconds), 30) if seconds.isdecimal() else 5
+                elif 400 <= resp.status < 500 and resp.status != 429:
+                    return {}  # 404: no such song; otherwise it can't be looked up
+                else:
+                    resp.raise_for_status()
+                    return await resp.json()
+            await asyncio.sleep(pause)
+        raise AssertionError("unreachable")
 
     def _apply(
         self,

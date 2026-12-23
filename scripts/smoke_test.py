@@ -84,8 +84,7 @@ async def run_live(
     try:
         # 1. Authentication (user token).
         user_info = await client.authenticator.authenticate_with_token(config.token)
-        email = user_info.get("email", "unknown") if isinstance(user_info, dict) else ""
-        rec.record("Token authentication", bool(user_info), f"user: {email}")
+        rec.record("Token authentication", bool(user_info), "token accepted")
 
         # 2. App-secret discovery (needed to sign file-URL requests).
         await client.authenticator.configure_authentication()
@@ -109,6 +108,8 @@ async def run_live(
         # 4. Album metadata fetch + schema validation.
         album_meta = await client.fetch_album_metadata(album_id)
         items = album_meta.get("tracks", {}).get("items", [])
+        if not items and (ids := await client.fetch_album_track_ids(album_id)):
+            items = [await client.fetch_track_metadata(ids[0])]
         required = ["id", "title", "artist", "tracks_count", "image", "media_count"]
         missing = [k for k in required if k not in album_meta]
         rec.record(

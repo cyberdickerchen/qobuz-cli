@@ -33,6 +33,30 @@ def _get_base_title(album: dict[str, Any]) -> str:
     return re.sub(r"[\(\[][^()\[\]]*[\)\]]", "", title).strip().lower()
 
 
+_NUMBER = r"\d+|[ivxlc]+|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve"
+_NUMBER_REGEX = re.compile(rf"\b(?:{_NUMBER})\b")
+# Numbering inside brackets, as in "(Vol. 2)" or "[CD 1]", unlike "(2011 Remaster)".
+_BRACKETED_NUMBER_REGEX = re.compile(
+    r"\b(?:vol|volume|cd|dis[ck]|part|pt|book|set|no|nr|op|bwv|kv?)\b\.?\s*"
+    rf"({_NUMBER})\b"
+)
+_KEY_REGEX = re.compile(r"\bin ([a-g](?:[ -](?:flat|sharp))? (?:major|minor))\b")
+
+
+def _get_work_markers(album: dict[str, Any]) -> tuple[list[str], ...]:
+    """
+    Returns what tells numbered works apart: "Symphony No. 5" and "Symphony No. 6"
+    or "in A Major" and "in D Major" are nearly identical as text, but different.
+    """
+    title = album.get("title", "").lower()
+    in_brackets = " ".join(re.findall(r"[\(\[]([^()\[\]]*)[\)\]]", title))
+    return (
+        _NUMBER_REGEX.findall(_get_base_title(album)),
+        _BRACKETED_NUMBER_REGEX.findall(in_brackets),
+        _KEY_REGEX.findall(title),
+    )
+
+
 def _find_best_version_in_group(
     group: list[dict[str, Any]], skip_extras: bool
 ) -> dict[str, Any]:
@@ -70,7 +94,9 @@ def _find_best_version_in_group(
 
 
 def smart_discography_filter(
-    items: list[dict[str, Any]], skip_extras: bool = True
+    items: list[dict[str, Any]],
+    skip_extras: bool = True,
+    artist_id: str | None = None,
 ) -> list[dict[str, Any]]:
     """
     Filters a list of album items to select the best version of each album using
@@ -79,6 +105,7 @@ def smart_discography_filter(
 
     Args:
         items: A list of album metadata dictionaries from the Qobuz API.
+        artist_id: The artist asked for; albums credited to others are left out.
         skip_extras: If True, attempts to filter out deluxe, live, and special editions
                      when a standard version is available.
 
@@ -90,13 +117,13 @@ def smart_discography_filter(
 
     # Filter out albums where the primary artist doesn't match (e.g., features)
     # This check is important to do upfront to ensure accurate clustering.
-    requested_artist = items[0].get("artist", {}).get("name")
-    if requested_artist:
-        items = [
-            item
-            for item in items
-            if item.get("artist", {}).get("name") == requested_artist
-        ]
+    own_albums = [
+        item
+        for item in items
+        if artist_id and str(item.get("artist", {}).get("id")) == str(artist_id)
+    ]
+    # Conductors and soloists may have no album credited to them in first place.
+    items = own_albums or items
 
     # --- New Clustering Logic ---
     album_groups: list[list[dict[str, Any]]] = []
@@ -112,7 +139,8 @@ def smart_discography_filter(
                 None, album_base_title, representative_base_title
             ).ratio()
 
-            if ratio >= SIMILARITY_THRESHOLD:
+            same_work = _get_work_markers(album) == _get_work_markers(group[0])
+            if ratio >= SIMILARITY_THRESHOLD and same_work:
                 group.append(album)
                 found_a_group = True
                 break

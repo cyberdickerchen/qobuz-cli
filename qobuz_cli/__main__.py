@@ -34,12 +34,12 @@ def main() -> None:
         pass
     except (KeyboardInterrupt, asyncio.CancelledError):
         console.print("\n[yellow]⚠️  Operation cancelled by user.[/yellow]")
-        sys.exit(0)
+        sys.exit(130)
     except QobuzCliError as e:
-        console.print(f"\n{format_error_with_suggestions(e)}")
+        console.print("\n", format_error_with_suggestions(e))
         sys.exit(1)
     except Exception as e:
-        console.print(f"\n{format_error_with_suggestions(e, {'type': 'Unexpected'})}")
+        console.print("\n", format_error_with_suggestions(e, {"type": "Unexpected"}))
         log.debug("Full traceback:", exc_info=True)
         sys.exit(1)
 

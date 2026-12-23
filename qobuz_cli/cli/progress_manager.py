@@ -13,6 +13,7 @@ from typing import Any
 from rich.console import Console
 from rich.layout import Layout
 from rich.live import Live
+from rich.markup import escape
 from rich.panel import Panel
 from rich.progress import (
     BarColumn,
@@ -271,8 +272,8 @@ class ProgressManager:
                 if progress_pct > 50
                 else "yellow"
             )
-            card.add_row(f"[cyan]{artist}[/cyan]")
-            card.add_row(f"[yellow]{title}[/yellow]")
+            card.add_row(f"[cyan]{escape(artist)}[/cyan]")
+            card.add_row(f"[yellow]{escape(title)}[/yellow]")
             card.add_row(f"[{bar_color}]{bar}[/{bar_color}]")
             card.add_row(f"[dim]{album_info['completed']}/{album_info['total']}[/dim]")
             album_cards.append(card)

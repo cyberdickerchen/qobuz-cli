@@ -142,8 +142,8 @@ class TrackArchive:
         records = [
             (
                 str(meta["id"]),
-                meta.get("performer", {}).get("name"),
-                meta.get("album", {}).get("title"),
+                (meta.get("performer") or {}).get("name"),
+                (meta.get("album") or {}).get("title"),
                 meta.get("title"),
             )
             for meta in track_metas
