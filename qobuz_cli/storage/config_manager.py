@@ -140,16 +140,30 @@ class ConfigManager:
             raise ConfigurationError(f"Failed to save configuration file: {e}") from e
 
     def read_settings(self) -> dict[str, Any]:
-        """Returns the settings of an existing config file; empty if unreadable."""
+        """
+        Returns the settings of an existing config file; empty if there is none or
+        it isn't a config file at all.
+
+        Raises:
+            ConfigurationError: If a value is invalid.
+        """
         try:
             if not self._parser.read(self.config_file_path, encoding="utf-8"):
                 return {}
             return self._get_config_as_dict()
-        except (configparser.Error, UnicodeDecodeError, ValueError):
+        except (configparser.Error, UnicodeDecodeError):
             return {}
 
     def _get_config_as_dict(self) -> dict[str, Any]:
         """Reads the 'DEFAULT' section of the INI file into a dictionary."""
+        try:
+            return self._parse_section()
+        except ValueError as e:  # e.g. "maybe" instead of true or false
+            raise ConfigurationError(
+                f"Invalid value in '{self.config_file_path}': {e}"
+            ) from e
+
+    def _parse_section(self) -> dict[str, Any]:
         section = self._parser["DEFAULT"]
         return {
             "token": section.get("token", ""),
@@ -174,6 +188,8 @@ class ConfigManager:
             "no_fallback": section.getboolean("no_fallback", False),
             "smart_discography": section.getboolean("smart_discography", False),
             "download_archive": section.getboolean("download_archive", False),
+            "verify": section.getboolean("verify", False),
+            "pause": section.get("pause", ""),
         }
 
     def _migrate_if_needed(self) -> bool:

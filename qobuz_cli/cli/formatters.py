@@ -2,18 +2,24 @@
 Functions for formatting and displaying data in the console using Rich.
 """
 
+import unicodedata
 from pathlib import Path
 from typing import Any
 
 from rich import box
 from rich.console import Console
+from rich.markup import escape
 from rich.panel import Panel
 from rich.table import Table
 from rich.text import Text
 
 from qobuz_cli.models.config import QUALITY_MAP, DownloadConfig
 from qobuz_cli.models.stats import DownloadStats
-from qobuz_cli.utils.formatting import format_duration, format_size
+from qobuz_cli.utils.formatting import (
+    format_duration,
+    format_size,
+    get_album_title,
+)
 
 
 def format_error_with_suggestions(
@@ -81,6 +87,82 @@ def format_error_with_suggestions(
         border_style="red",
         expand=False,
     )
+
+
+def _plain(text: Any) -> str:
+    """Escapes text from Qobuz for the terminal, without control characters."""
+    text = " ".join(str(text).split())
+    return escape("".join(c for c in text if unicodedata.category(c) != "Cc"))
+
+
+def _describe_album_quality(album: dict[str, Any]) -> str:
+    """The best quality Qobuz offers; single tracks can be lower."""
+    depth, rate = album.get("maximum_bit_depth"), album.get("maximum_sampling_rate")
+    return f"{depth}/{rate:g}" if depth and rate else "quality unknown"
+
+
+def _album_link(album: dict[str, Any]) -> str:
+    return f"https://play.qobuz.com/album/{album.get('id')}"
+
+
+def _album_heading(album: dict[str, Any]) -> str:
+    artist = (album.get("artist") or {}).get("name") or "Unknown Artist"
+    heading = f"[bold]{_plain(artist)} - {_plain(get_album_title(album))}[/bold]"
+    if not album.get("streamable"):
+        heading += " [red](not available)[/red]"
+    return heading
+
+
+def print_album_list(albums: list[dict[str, Any]], total: int) -> None:
+    """Prints search results: per album a heading, the key facts and the link."""
+    console = Console(emoji=False)
+    for number, album in enumerate(albums, 1):
+        tracks = album.get("tracks_count") or 0
+        facts = [
+            str(album.get("release_date_original") or "")[:4],
+            (album.get("label") or {}).get("name"),
+            _describe_album_quality(album),
+            f"{tracks} track{'' if tracks == 1 else 's'}",
+        ]
+        details = " · ".join(_plain(fact) for fact in facts if fact)
+        console.print(
+            f"{number:>3}. {_album_heading(album)}", soft_wrap=True, highlight=False
+        )
+        console.print(f"     {details}", highlight=False)
+        # Never wrapped, so it can be copied and piped.
+        console.print(f"     {_album_link(album)}", soft_wrap=True, highlight=False)
+    if total > len(albums):
+        console.print(f"\n[dim]{len(albums)} of {total} albums; see --limit.[/dim]")
+
+
+def print_album_info(album: dict[str, Any], has_booklet: bool) -> None:
+    """Prints what is needed to tell editions of an album apart."""
+    console = Console(emoji=False)
+    discs = album.get("media_count") or 1
+    count = f"{album.get('tracks_count') or 0} on {discs} disc{'s' * (discs != 1)}"
+    channels = album.get("maximum_channel_count") or 2
+    rows = {
+        "Released": album.get("release_date_original"),
+        "Label": (album.get("label") or {}).get("name"),
+        "Copyright": album.get("copyright"),
+        "Type": album.get("release_type"),
+        "Genre": (album.get("genre") or {}).get("name"),
+        "Tracks": count,
+        "Length": format_duration(album.get("duration") or 0),
+        "Best quality": _describe_album_quality(album)
+        + (f", {channels} channels" if channels > 2 else ""),
+        "Booklet": "yes" if has_booklet else "no",
+        "Barcode": album.get("upc"),
+        "Link": _album_link(album),
+    }
+    console.print(_album_heading(album), soft_wrap=True, highlight=False)
+    for name, value in rows.items():
+        if value:
+            console.print(
+                f"  [cyan]{name + ':':<14}[/cyan]{_plain(value)}",
+                soft_wrap=True,
+                highlight=False,
+            )
 
 
 def print_config(config_path: Path, config_data: dict[str, Any]):
@@ -204,6 +286,14 @@ def print_summary_panel(
             "⚠ Lyrics not fetched:", f"[yellow]{stats.lyrics_failed}[/yellow]"
         )
 
+    if stats.tracks_verified > 0:
+        stats_table.add_row("✓ Verified:", f"[green]{stats.tracks_verified}[/green]")
+
+    if stats.length_differs > 0:
+        stats_table.add_row(
+            "⚠ Length differs:", f"[yellow]{stats.length_differs}[/yellow]"
+        )
+
     # Failure metrics
     if stats.tracks_failed > 0:
         stats_table.add_row("✗ Failed:", f"[bold red]{stats.tracks_failed}[/bold red]")
@@ -220,7 +310,8 @@ def print_summary_panel(
         "Total Size:", f"[cyan]{format_size(stats.total_size_downloaded)}[/cyan]"
     )
 
-    avg_speed = stats.total_size_downloaded / duration_s if duration_s > 0 else 0
+    active_s = duration_s - stats.paused_seconds
+    avg_speed = stats.total_size_downloaded / active_s if active_s > 0 else 0
     stats_table.add_row(
         "Avg. Speed:", f"[magenta]{format_size(int(avg_speed))}/s[/magenta]"
     )
@@ -242,8 +333,8 @@ def print_summary_panel(
         )
 
     # Performance metrics
-    if stats.tracks_downloaded > 0 and duration_s > 0:
-        tracks_per_minute = (stats.tracks_downloaded / duration_s) * 60
+    if stats.tracks_downloaded > 0 and active_s > 0:
+        tracks_per_minute = (stats.tracks_downloaded / active_s) * 60
         stats_table.add_row(
             "Throughput:", f"[cyan]{tracks_per_minute:.1f} tracks/min[/cyan]"
         )

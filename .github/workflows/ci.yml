@@ -46,5 +46,7 @@ jobs:
         run: uv python install ${{ matrix.python-version }}
       - name: Install dependencies
         run: uv sync
+      - name: Install ffmpeg (for the --verify tests)
+        run: sudo apt-get update && sudo apt-get install -y ffmpeg
       - name: Run tests
         run: uv run pytest

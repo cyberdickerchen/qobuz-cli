@@ -35,6 +35,32 @@ def format_duration(seconds: float) -> str:
     return " ".join(parts)
 
 
+def parse_pause(text: str) -> tuple[float, float]:
+    """
+    Parses a pause such as "10m" or a range such as "5-15m" or "90s-1h" into the
+    shortest and longest number of seconds. Empty or "0" means no pause.
+    """
+    text = text.strip().lower()
+    if text in {"", "0"}:
+        return 0.0, 0.0
+    match = re.fullmatch(
+        r"(\d+(?:\.\d+)?)\s*([smh]?)(?:\s*-\s*(\d+(?:\.\d+)?)\s*([smh]))?", text
+    )
+    if not match or not (match[2] or match[4]):
+        raise ValueError(
+            f"Invalid pause '{text}'. Give a time with its unit (s, m or h), such as "
+            "10m, or a range for a random pause, such as 5-15m."
+        )
+    seconds = {"s": 1, "m": 60, "h": 3600}
+    shortest = float(match[1]) * seconds[match[2] or match[4]]
+    longest = float(match[3]) * seconds[match[4]] if match[3] else shortest
+    if longest < shortest:
+        raise ValueError(f"Invalid pause '{text}': the longer time comes second.")
+    if longest > 24 * 3600:
+        raise ValueError(f"Invalid pause '{text}': 24h is the longest possible.")
+    return shortest, longest
+
+
 def get_track_title(track_meta: dict[str, Any]) -> str:
     """Constructs a full track title including its version, if available."""
     title = track_meta.get("title", "Unknown Title")

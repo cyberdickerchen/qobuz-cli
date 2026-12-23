@@ -18,6 +18,10 @@ class DownloadStats:
     tracks_downgraded: int = 0
     tracks_failed: int = 0
     lyrics_failed: int = 0  # lookups that failed, not songs without lyrics
+    fetches: int = 0  # audio files (or booklets, if only those) asked for
+    paused_seconds: float = 0.0
+    tracks_verified: int = 0  # decoded completely without an error
+    length_differs: int = 0  # verified, but not as long as Qobuz lists them
     items_failed: int = 0  # URLs or albums that failed as a whole
     total_size_downloaded: int = 0
     dry_run: bool = False

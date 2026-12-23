@@ -12,13 +12,14 @@ from pathlib import Path
 import aiohttp
 import pytest
 from aiohttp import web
-from mutagen.flac import FLAC
+from mutagen.flac import FLAC, Picture
 from mutagen.id3 import ID3, TXXX
 from typer.testing import CliRunner
 
 from qobuz_cli import __main__ as main_module
 from qobuz_cli.api.client import QobuzAPIClient
 from qobuz_cli.cli import app as cli_app
+from qobuz_cli.cli.formatters import print_summary_panel
 from qobuz_cli.core import download_manager
 from qobuz_cli.exceptions import ConfigurationError, QobuzCliError
 from qobuz_cli.media import FileIntegrityChecker
@@ -28,7 +29,7 @@ from qobuz_cli.media.tagger import PerformersParser, Tagger
 from qobuz_cli.storage.archive import TrackArchive
 from qobuz_cli.storage.config_manager import DEFAULT_OUTPUT_TEMPLATE, ConfigManager
 from qobuz_cli.utils.discography import smart_discography_filter
-from qobuz_cli.utils.formatting import describe_error
+from qobuz_cli.utils.formatting import describe_error, parse_pause
 from qobuz_cli.utils.path import PathFormatter, parse_qobuz_url, safe_dir_name
 
 TOKEN = "SECRET-TOKEN"
@@ -63,6 +64,7 @@ class FakeQobuz:
         self.announced: int | None = None  # tracks_count/albums_count to claim
         self.albums_count: int | None = None
         self.upc = "111"
+        self.audio: list[bytes] = []  # files to send, the last one repeatedly
         self.audio_failures = 0  # how many audio requests to refuse
         self.audio_links = 0
         self.artist_name = "Artist"
@@ -118,6 +120,19 @@ class FakeQobuz:
                 items = [self.track(i) for i in track_ids[: self.listed]]
                 album["tracks"] = {"items": items}
             return web.json_response(album)
+        if path.endswith("album/search"):
+            found = [
+                {"id": i, "title": f"Title {i}", "streamable": True, **album}
+                for i, album in self.albums.items()
+            ]
+            return web.json_response(
+                {
+                    "albums": {
+                        "total": len(found),
+                        "items": found[: int(query["limit"])],
+                    }
+                }
+            )
         if path.endswith("playlist/get"):
             offset = int(query.get("offset", 0))
             page = self.playlist[offset : offset + self.page_size]
@@ -147,6 +162,9 @@ class FakeQobuz:
         if self.audio_failures:
             self.audio_failures -= 1
             return web.Response(status=403)
+        if self.audio:
+            body = self.audio.pop(0) if len(self.audio) > 1 else self.audio[0]
+            return web.Response(body=body)
         return web.Response(body=flac_bytes(self.seconds))
 
     def count(self, ending: str) -> int:
@@ -1506,3 +1524,380 @@ QobuzAPIClient._initialize_session = start
 sys.argv = ["qcli", "download", "--no-cover", "https://play.qobuz.com/album/a"]
 program.main()
 """
+
+
+# --- Checking files, pausing, searching
+
+
+@pytest.fixture(scope="session")
+def audio(tmp_path_factory):
+    """Real audio: five minutes (as the fake lists it), and the same, damaged."""
+    if not FileIntegrityChecker.can_verify():
+        pytest.skip("ffmpeg is not installed")
+    folder = tmp_path_factory.mktemp("audio")
+    noise = "anoisesrc=d=300:r=8000:a=0.1:seed=1"
+    for name in ("sound.flac", "sound.mp3"):
+        subprocess.run(
+            ["ffmpeg", "-v", "error", "-f", "lavfi", "-i", noise, folder / name],
+            check=True,
+        )
+    sound = (folder / "sound.flac").read_bytes()
+    middle = len(sound) // 2
+    # One changed bit, in a file without a checksum of the whole audio like Qobuz's.
+    damaged = bytearray(sound)
+    damaged[26:42] = bytes(16)
+    damaged[middle] ^= 1
+    return {
+        "sound": sound,
+        "damaged": bytes(damaged),
+        "html": b"<html>Try again later</html>",
+        "cut": sound[:middle],
+        "mp3": (folder / "sound.mp3").read_bytes(),
+    }
+
+
+@pytest.mark.parametrize("kind", ["damaged", "cut", "html"])
+def test_verify_fetches_a_damaged_file_again(qobuz, audio, kind):
+    qobuz.track_ids, qobuz.audio = [1], [audio[kind], audio["sound"]]
+    result = qobuz.download("--verify")
+    assert result.exit_code == 0
+    assert qobuz.audio_links == 3  # signing in asks for one, too
+    assert "Verified: 1" in " ".join(result.output.split())
+    assert next(Path.cwd().rglob("*.flac")).stat().st_size > len(audio["cut"]) * 1.5
+
+
+def test_verify_does_not_keep_a_file_that_stays_damaged(qobuz, audio):
+    qobuz.track_ids, qobuz.audio = [1], [audio["damaged"]]
+    result = qobuz.download("--verify", "--archive")
+    assert result.exit_code == 1
+    assert qobuz.files() == []
+    assert not list(Path.cwd().rglob("*.tmp"))
+    qobuz.audio = [audio["sound"]]
+    assert qobuz.download("--verify", "--archive").exit_code == 0  # not archived
+
+
+def test_verify_reports_a_damaged_file_that_exists_but_keeps_it(qobuz, audio, caplog):
+    qobuz.track_ids, qobuz.audio = [1], [audio["damaged"]]
+    assert qobuz.download().exit_code == 0
+    assert qobuz.files() == ["01. T1.flac"]
+    result = qobuz.download("--verify")
+    assert result.exit_code == 1
+    assert "Damaged" in caplog.text
+    assert qobuz.files() == ["01. T1.flac"]
+
+
+def test_verify_mentions_other_lengths(qobuz, audio, monkeypatch):
+    qobuz.track_ids, qobuz.audio = [1], [audio["sound"]]
+    track = qobuz.track
+    monkeypatch.setattr(qobuz, "track", lambda i: {**track(i), "duration": 296})
+    result = qobuz.download("--verify")
+    assert result.exit_code == 0
+    assert "Length differs: 1" in " ".join(result.output.split())
+
+
+def test_verify_checks_mp3(tmp_path, monkeypatch, audio):
+    monkeypatch.chdir(tmp_path)
+    path = Path("Bach: a.mp3")  # ffmpeg could take "Bach:" for a protocol
+    sound = audio["mp3"]
+    middle = len(sound) // 2
+    for content, is_sound in (
+        (sound, True),
+        (sound[:middle] + bytes(20000) + sound[middle + 20000 :], False),
+        (sound[: sound.index(sound[417:419], middle)], False),  # whole frames
+        (b"no audio at all" * 1000, False),
+    ):
+        path.write_bytes(content)
+        damage = asyncio.run(FileIntegrityChecker.find_damage(str(path), True))
+        assert (damage is None) == is_sound
+
+
+def test_verify_without_ffmpeg_stops_at_once(qobuz, monkeypatch):
+    monkeypatch.setattr("shutil.which", lambda name: None)
+    result = qobuz.download("--verify")
+    assert result.exit_code == 1
+    assert "needs ffmpeg" in result.output
+    assert qobuz.audio_links == 0
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("", (0, 0)),
+        ("0", (0, 0)),
+        ("90s", (90, 90)),
+        ("1.5h", (5400, 5400)),
+        ("5-15m", (300, 900)),
+        ("90s - 5m", (90, 300)),
+    ],
+)
+def test_pause_is_parsed(text, expected):
+    assert parse_pause(text) == expected
+
+
+@pytest.mark.parametrize(
+    "text", ["10", "5-15", "15-5m", "m", "-5m", "5m-15", "soon", "25h"]
+)
+def test_unclear_pause_is_refused(qobuz, text):
+    with pytest.raises(ValueError, match="Invalid pause"):
+        parse_pause(text)
+    assert qobuz.download(f"--pause={text}").exit_code == 1
+    assert qobuz.audio_links == 0
+
+
+@pytest.fixture
+def pauses(qobuz, monkeypatch):
+    """Records the pauses instead of waiting; per pause the links asked for so far."""
+    taken = []
+    sleep = asyncio.sleep
+
+    async def fake_sleep(seconds, *args):
+        if 300 <= seconds <= 900:
+            taken.append((seconds, qobuz.audio_links))
+            seconds = 0
+        await sleep(seconds, *args)
+
+    monkeypatch.setattr(download_manager.asyncio, "sleep", fake_sleep)
+    return taken
+
+
+ALBUM_LINKS = tuple(f"https://play.qobuz.com/album/{i}" for i in "abc")
+
+
+def test_pause_between_albums_only(qobuz, pauses):
+    qobuz.albums = {i: {"title": i, "upc": i} for i in "abc"}
+    result = qobuz.download("--pause", "5-15m", urls=ALBUM_LINKS)
+    assert result.exit_code == 0
+    assert [links for _, links in pauses] == [3, 5]  # one album at a time, plus sign-in
+    assert all(300 <= seconds <= 900 for seconds, _ in pauses)
+    assert pauses[0][0] != pauses[1][0]
+
+
+def test_continued_list_does_not_pause_for_finished_albums(qobuz, pauses):
+    qobuz.albums = {
+        i: {"title": i, "upc": i, "track_ids": [n, n + 1]}
+        for i, n in (("a", 1), ("b", 3), ("c", 5))
+    }
+    qobuz.download("--archive", urls=ALBUM_LINKS[:2])
+    qobuz.download("--archive", "--pause", "5m", urls=ALBUM_LINKS)
+    assert pauses == []
+    assert len(qobuz.files()) == 6
+
+
+def test_one_pause_before_finished_albums(qobuz, pauses):
+    qobuz.albums = {
+        i: {"title": i, "upc": i, "track_ids": [n]}
+        for i, n in (("a", 1), ("b", 2), ("c", 3))
+    }
+    qobuz.download("--archive", urls=ALBUM_LINKS[1:])
+    qobuz.download("--archive", "--pause", "5m", urls=ALBUM_LINKS)
+    assert len(pauses) == 1
+
+
+def test_speed_leaves_out_the_pauses(capsys):
+    stats = download_manager.DownloadStats(
+        tracks_downloaded=1, total_size_downloaded=1024 * 100, paused_seconds=90
+    )
+    print_summary_panel(stats, 100)
+    assert "10.0 KB/s" in capsys.readouterr().out
+
+
+def test_pause_applies_to_discographies(qobuz, pauses):
+    qobuz.albums = {i: {"title": i, "upc": i} for i in "abc"}
+    qobuz.download("--pause", "5m", urls=["https://play.qobuz.com/artist/1"])
+    assert len(pauses) == 2
+
+
+def test_dry_run_does_not_pause(qobuz, pauses):
+    qobuz.download("--pause", "5m", "--dry-run", urls=ALBUM_LINKS)
+    assert pauses == []
+
+
+def test_settings_for_checking_and_pausing_can_be_saved(qobuz):
+    manager = ConfigManager(cli_app.CONFIG_FILE)
+    settings = {**manager.read_settings(), "verify": True, "pause": "5-15m"}
+    manager.save_new_config(settings)
+    config = ConfigManager(cli_app.CONFIG_FILE).load_config()
+    assert config.verify is True
+    assert config.pause == "5-15m"
+
+
+def test_search_lists_albums(qobuz):
+    label = {"name": "Label [x]"}
+    quality = {"maximum_bit_depth": 24, "maximum_sampling_rate": 44.1}
+    qobuz.albums = {"a": {"label": label, **quality}, "b": {}, "c": {}}
+    result = CliRunner().invoke(cli_app.app, ["search", "two", "words", "-n", "2"])
+    assert result.exit_code == 0
+    assert "Title a" in result.output
+    assert "Label [x] · 24/44.1" in result.output
+    assert "https://play.qobuz.com/album/a\n" in result.output
+    assert "2 of 3" in result.output
+    assert qobuz.requests[-1].query["query"] == "two words"
+    assert "Authenticating" not in result.output
+
+
+def test_search_without_result_fails(qobuz):
+    assert CliRunner().invoke(cli_app.app, ["search", "x"]).exit_code == 1
+
+
+def test_info_describes_albums(qobuz):
+    qobuz.album = {
+        "version": "Remaster",
+        "label": {"name": "Label"},
+        "media_count": 2,
+        "maximum_bit_depth": 24,
+        "maximum_sampling_rate": 192,
+        "goodies": [{"file_format_id": 21, "url": "http://x/b.pdf"}],
+    }
+    qobuz.dead_albums = {"gone"}
+    link = "https://play.qobuz.com/album/"
+    result = CliRunner().invoke(cli_app.app, ["info", link + "gone", link + "a"])
+    text = " ".join(result.output.split())
+    assert result.exit_code == 1  # because of the first one
+    assert "no album gone" in text
+    assert "Album (Remaster)" in text
+    assert "Tracks: 2 on 2 discs" in text
+    assert "Best quality: 24/192" in text
+    assert "Booklet: yes" in text
+
+
+def test_info_refuses_other_links(qobuz):
+    result = CliRunner().invoke(cli_app.app, ["info", "https://play.qobuz.com/track/1"])
+    assert result.exit_code == 1
+    assert "Not a link to an album" in result.output
+
+
+def test_verify_compares_the_checksum_of_the_file(tmp_path, audio):
+    path = tmp_path / "a.flac"
+    sound = bytearray(audio["sound"])
+    sound[26] ^= 1  # the stored MD5
+    path.write_bytes(sound)
+    damage = asyncio.run(FileIntegrityChecker.find_damage(str(path), False))
+    assert damage == "its checksum is wrong"
+
+
+def test_verify_notices_missing_frames(tmp_path, audio):
+    path = tmp_path / "a.flac"
+    sound = bytearray(audio["sound"])
+    sound[26:42] = bytes(16)  # like Qobuz's files, without a stored MD5
+    first = sound.index(b"\xff\xf8")
+    start = bytes(sound[first : first + 4])
+    frames = [first]
+    while (position := sound.find(start, frames[-1] + 4)) > 0:
+        frames.append(position)
+    for content, is_sound in (
+        (sound, True),
+        (sound + b"TAG" + bytes(125), True),  # not audio
+        (sound[: frames[3]] + sound[frames[4] :], False),
+        (sound[: frames[-1]], False),
+    ):
+        path.write_bytes(content)
+        damage = asyncio.run(FileIntegrityChecker.find_damage(str(path), False))
+        assert (damage is None) == is_sound
+
+
+@pytest.mark.skipif(os.name == "nt", reason="uses a shell script")
+def test_stopped_ffmpeg_is_not_taken_for_damage(qobuz, monkeypatch, caplog):
+    qobuz.track_ids = [1]
+    qobuz.download()
+    tool = Path("bin/ffmpeg")
+    tool.parent.mkdir()
+    tool.write_text("#!/bin/sh\nkill -9 $$\n")
+    tool.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{tool.parent.resolve()}:{os.environ['PATH']}")
+    result = qobuz.download("--verify")
+    assert result.exit_code == 1
+    assert "Not checked" in caplog.text
+    assert "Delete" not in caplog.text
+
+
+def test_verify_ignores_an_odd_cover(tmp_path, audio):
+    path = tmp_path / "a.flac"
+    path.write_bytes(audio["sound"])
+    file, cover = FLAC(path), Picture()
+    cover.type, cover.mime, cover.data = 3, "image/jpeg", b"\xff\xd8\xff" + b"x" * 999
+    file.add_picture(cover)
+    file.add_picture(Picture())  # empty
+    file.save()
+    assert asyncio.run(FileIntegrityChecker.find_damage(str(path), False)) is None
+
+
+@pytest.mark.skipif(os.name == "nt", reason="uses a shell script")
+def test_stopping_while_verifying_ends_ffmpeg(tmp_path, monkeypatch):
+    tool, pid_file = tmp_path / "ffmpeg", tmp_path / "pid"
+    tool.write_text(f"#!/bin/sh\necho $$ > {pid_file}\nexec sleep 60\n")
+    tool.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{tmp_path}{os.pathsep}{os.environ['PATH']}")
+    path = tmp_path / "a.flac"
+    path.write_bytes(flac_bytes(5))
+
+    async def scenario():
+        task = asyncio.create_task(FileIntegrityChecker.find_damage(str(path), False))
+        while not (pid_file.exists() and pid_file.read_text().strip()):
+            await asyncio.sleep(0.01)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    asyncio.run(scenario())
+    with pytest.raises(ProcessLookupError):
+        os.kill(int(pid_file.read_text()), 0)
+
+
+def test_no_pause_after_what_was_not_fetched(qobuz, pauses, audio):
+    qobuz.albums = {i: {"title": i, "upc": i} for i in "abc"}
+    qobuz.audio = [audio["damaged"]]
+    qobuz.download(urls=ALBUM_LINKS[:2])
+    qobuz.dead_albums = {"gone"}
+    bad = ("https://play.qobuz.com/albun/a", "https://play.qobuz.com/album/gone")
+    result = qobuz.download("--verify", "--pause", "5m", urls=(*bad, *ALBUM_LINKS))
+    assert result.exit_code == 1
+    assert pauses == []
+
+
+def test_pause_applies_to_booklets(qobuz, pauses, monkeypatch):
+    async def fetch(*args, **kwargs):
+        return True
+
+    monkeypatch.setattr(Downloader, "download_asset", fetch)
+    booklet = [{"file_format_id": 21, "url": "http://x/b.pdf"}]
+    qobuz.albums = {i: {"title": i, "upc": i, "goodies": booklet} for i in "abc"}
+    qobuz.download("--booklet-only", "--pause", "5m", urls=ALBUM_LINKS)
+    assert len(pauses) == 2
+
+
+def test_failing_lastfm_link_does_not_end_the_list(qobuz, monkeypatch):
+    async def fail(self, url):
+        raise FileExistsError("List")
+
+    monkeypatch.setattr(
+        download_manager.DownloadManager, "_process_lastfm_playlist", fail
+    )
+    links = ("https://www.last.fm/user/x/playlists/1", ALBUM_LINKS[0])
+    result = qobuz.download("--pause", "5m", urls=links)
+    assert result.exit_code == 1
+    assert len(qobuz.files()) == 2
+
+
+def test_invalid_switch_in_the_config_is_explained(qobuz):
+    text = cli_app.CONFIG_FILE.read_text(encoding="utf-8")
+    cli_app.CONFIG_FILE.write_text(text.replace("verify = false", "verify = maybe"))
+    for command in (["search", "x"], ["validate"], ["--show-config"]):
+        result = CliRunner().invoke(cli_app.app, command)
+        assert result.exit_code == 1
+        assert "maybe" in result.output
+
+
+def test_init_does_not_drop_settings_it_cannot_read(qobuz):
+    text = cli_app.CONFIG_FILE.read_text(encoding="utf-8")
+    text = text.replace("verify = false", "verify = maybe")
+    cli_app.CONFIG_FILE.write_text(text, encoding="utf-8")
+    args = ["init", "NEW", "--force", "--app-id", "123456789", "--app-secret", "s"]
+    result = CliRunner().invoke(cli_app.app, args)
+    assert result.exit_code == 1
+    assert cli_app.CONFIG_FILE.read_text(encoding="utf-8") == text
+
+
+def test_titles_cannot_control_the_terminal(qobuz):
+    qobuz.albums = {"a": {"title": "A\x1b[31m\x07 :smile:\nB"}}
+    result = CliRunner().invoke(cli_app.app, ["search", "x"])
+    assert "A[31m :smile: B" in result.output

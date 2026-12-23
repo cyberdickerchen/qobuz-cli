@@ -9,6 +9,7 @@ import os
 import signal
 import sys
 import time
+from collections.abc import Awaitable, Callable
 from contextlib import suppress
 from enum import StrEnum
 from pathlib import Path
@@ -22,14 +23,19 @@ from rich.markup import escape
 from qobuz_cli import __version__
 from qobuz_cli.api.client import QobuzAPIClient
 from qobuz_cli.core.download_manager import DownloadManager
+from qobuz_cli.core.track_processor import extract_booklet_url
 from qobuz_cli.exceptions import QobuzCliError
+from qobuz_cli.media import FileIntegrityChecker
 from qobuz_cli.media.downloader import close_connection_pool
 from qobuz_cli.storage.archive import TrackArchive
 from qobuz_cli.storage.config_manager import ConfigManager
 from qobuz_cli.utils.formatting import describe_error
+from qobuz_cli.utils.path import parse_qobuz_url
 from qobuz_cli.web.bundle_fetcher import BundleFetcher
 
 from .formatters import (
+    print_album_info,
+    print_album_list,
     print_config,
     print_output_template_help,
     print_stats_table,
@@ -155,7 +161,11 @@ def main_callback(
             raise typer.Exit(code=1)
         config_manager = ConfigManager(CONFIG_FILE)
         config_manager._parser.read(CONFIG_FILE, encoding="utf-8")
-        config_data = config_manager._get_config_as_dict()
+        try:
+            config_data = config_manager._get_config_as_dict()
+        except QobuzCliError as e:
+            console.print(f"[red]✗ {escape(str(e))}[/red]")
+            raise typer.Exit(code=1) from e
         print_config(CONFIG_FILE, config_data)
         raise typer.Exit()
 
@@ -200,6 +210,14 @@ def init(
         )
         raise typer.Exit(code=1)
 
+    config_manager = ConfigManager(CONFIG_FILE)
+    try:
+        # A new token must not reset quality, output template and so on.
+        old_settings = config_manager.read_settings()
+    except QobuzCliError as e:
+        console.print(f"[red]✗ {escape(str(e))}. Correct it and try again.[/red]")
+        raise typer.Exit(code=1) from e
+
     async def _init_async():
         if app_id and app_secret:
             console.print(
@@ -225,9 +243,7 @@ def init(
         settings["token"] = token
         console.print("[green]✓ Using token authentication.[/green]")
 
-        config_manager = ConfigManager(CONFIG_FILE)
-        # A new token must not reset quality, output template and so on.
-        config_manager.save_new_config({**config_manager.read_settings(), **settings})
+        config_manager.save_new_config({**old_settings, **settings})
         console.print(
             f"\n[bold green]✓ Configuration saved to '{CONFIG_FILE}'[/bold green]"
         )
@@ -364,6 +380,21 @@ def download_command(
         "--archive/--no-archive",
         help="Keep a record of downloaded tracks to avoid re-downloading them.",
     ),
+    verify: bool | None = typer.Option(
+        None,
+        "--verify/--no-verify",
+        help=(
+            "Decode every file completely to check it (needs ffmpeg); a damaged "
+            "download is fetched once more."
+        ),
+    ),
+    pause: str | None = typer.Option(
+        None,
+        "--pause",
+        help=(
+            "Wait between albums, e.g. 10m, or 5-15m for a random time in that range."
+        ),
+    ),
     dry_run: bool = typer.Option(
         False,
         "--dry-run",
@@ -407,6 +438,8 @@ def download_command(
             "no_fallback": no_fallback,
             "smart_discography": smart_discography,
             "download_archive": download_archive,
+            "verify": verify,
+            "pause": pause,
             "dry_run": dry_run,
         }.items()
         if value is not None
@@ -433,6 +466,12 @@ def download_command(
             try:
                 config_manager = ConfigManager(CONFIG_FILE)
                 config = config_manager.load_config(cli_options)
+                if (
+                    config.verify
+                    and not dry_run_mode
+                    and not FileIntegrityChecker.can_verify()
+                ):
+                    raise QobuzCliError("--verify needs ffmpeg, which is not installed")
 
                 api_client = QobuzAPIClient(
                     config.app_id, config.secrets, config.max_workers
@@ -490,6 +529,84 @@ def download_command(
     asyncio.run(_download_async())
 
 
+def _run_lookup(lookup: Callable[[QobuzAPIClient], Awaitable[None]]) -> None:
+    """Runs a read-only command with a signed-in API client."""
+
+    async def _run():
+        config = ConfigManager(CONFIG_FILE).load_config()
+        api_client = QobuzAPIClient(config.app_id, config.secrets, config.max_workers)
+        try:
+            await api_client.authenticator.authenticate_with_token(config.token)
+            await lookup(api_client)
+        finally:
+            await api_client.close()
+
+    if log.level == logging.INFO:  # keep the output to the result
+        log.setLevel(logging.WARNING)
+    try:
+        asyncio.run(_run())
+    # ValueError: an answer that isn't JSON
+    except (QobuzCliError, TimeoutError, aiohttp.ClientError, ValueError) as e:
+        console.print(f"[bold red]Error: {escape(describe_error(e))}[/bold red]")
+        raise typer.Exit(code=1) from e
+
+
+@app.command()
+def search(
+    query: list[str] = typer.Argument(  # noqa: B008
+        ..., help="What to look for, e.g. artist and title."
+    ),
+    limit: int = typer.Option(
+        10, "-n", "--limit", min=1, max=100, help="Number of albums to show."
+    ),
+):
+    """Search Qobuz for albums and show their quality and links."""
+
+    async def _search(api_client: QobuzAPIClient) -> None:
+        result = await api_client.search_albums(" ".join(query), limit)
+        found = result.get("albums") or {}
+        albums = found.get("items") or []
+        if not albums:
+            console.print("[yellow]No albums found.[/yellow]")
+            raise typer.Exit(code=1)
+        print_album_list(albums, found.get("total") or 0)
+
+    _run_lookup(_search)
+
+
+@app.command()
+def info(
+    urls: list[str] = typer.Argument(  # noqa: B008
+        ..., help="One or more links to Qobuz albums."
+    ),
+):
+    """Show label, quality, track count and booklet of albums."""
+
+    async def _info(api_client: QobuzAPIClient) -> None:
+        has_failed = False
+        for number, url in enumerate(urls):
+            if number:
+                console.print()
+            kind, album_id = parse_qobuz_url(url) or ("", "")
+            if kind != "album":
+                console.print(f"[red]✗ Not a link to an album: {escape(url)}[/red]")
+                has_failed = True
+                continue
+            try:
+                album = await api_client.fetch_album_metadata(album_id)
+            except aiohttp.ClientResponseError as e:
+                if e.status != 404:
+                    raise
+                console.print(f"[red]✗ Qobuz has no album {escape(album_id)}.[/red]")
+                has_failed = True
+                continue
+            print_album_info(album, bool(extract_booklet_url(album)))
+        if has_failed:
+            raise typer.Exit(code=1)
+
+    _run_lookup(_info)
+
+
 @app.command()
 def validate():
     """Validate the current configuration."""
@@ -498,7 +615,7 @@ def validate():
         config = config_manager.load_config()
         print_validation_table(config)
     except QobuzCliError as e:
-        console.print(f"[red]✗ Configuration is invalid: {e}[/red]")
+        console.print(f"[red]✗ Configuration is invalid: {escape(str(e))}[/red]")
         raise typer.Exit(code=1) from e
 
 

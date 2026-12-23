@@ -78,6 +78,7 @@ class TrackProcessor:
         # Which release (barcode) owns which album folder.
         self._folder_owners: dict[str, str] = {}
         self._folder_lock = asyncio.Lock()
+        self._verify_slots = asyncio.Semaphore(4)  # decoding uses a core each
 
     async def _get_asset_lock(self, key: str) -> asyncio.Lock:
         """
@@ -110,6 +111,8 @@ class TrackProcessor:
         async with await self._get_asset_lock(str(path)):
             if path in self._failed_assets or await asyncio.to_thread(path.exists):
                 return False
+            if self.config.booklet_only:
+                self.stats.fetches += 1
             if await self.downloader.download_asset(
                 url, str(path), use_original_quality, self.config.max_workers
             ):
@@ -168,6 +171,7 @@ class TrackProcessor:
         Downloads the audio file. If that keeps failing, asks for a fresh link and
         tries again; asking also waits until Qobuz can be reached again.
         """
+        self.stats.fetches += 1
         for is_last in (False, False, True):
             try:
                 await self.downloader.download_file(
@@ -196,6 +200,73 @@ class TrackProcessor:
                 )
         return not FileIntegrityChecker.is_same_barcode(self._folder_owners[key], upc)
 
+    async def _find_damage(self, path: Path, is_mp3: bool) -> str | None:
+        """Returns what is wrong with a file, or None if it is sound (--verify)."""
+        async with self._verify_slots:
+            damage = await FileIntegrityChecker.find_damage(str(path), is_mp3)
+        if not damage:
+            self.stats.tracks_verified += 1
+        return damage
+
+    async def _verify_existing(
+        self, path: Path, is_mp3: bool, track_meta: dict[str, Any], display_title: str
+    ) -> bool:
+        """
+        Checks a file from an earlier run. A damaged one is only reported: it is
+        the user's file by now, so it is not deleted here.
+        """
+        try:
+            damage = await self._find_damage(path, is_mp3)
+        except QobuzCliError as e:
+            self.stats.tracks_failed += 1
+            log.error(f"  [red]✗ Not checked:[/] {display_title} ({e})")
+            return False
+        if damage:
+            self.stats.tracks_failed += 1
+            log.error(
+                f"  [red]✗ Damaged:[/] {display_title} ({damage}). Delete "
+                f"{escape(str(path))} and run this again to replace it."
+            )
+            return False
+        await self._warn_if_short(path, is_mp3, track_meta, display_title)
+        return True
+
+    async def _download_checked_audio(
+        self,
+        url: str,
+        temp_path: Path,
+        is_mp3: bool,
+        display_title: str,
+        refresh_url: Callable[[], Awaitable[str | None]] | None,
+        **options: Any,
+    ) -> None:
+        """Downloads the audio; with --verify, a damaged file is fetched once more."""
+        for is_last in (False, True):
+            await self._download_audio(url, temp_path, refresh_url, **options)
+            # Check before the file gets its final name: a bad file left there would
+            # be skipped as "already exists" on the next run.
+            is_valid = await (
+                FileIntegrityChecker.check_mp3_async(str(temp_path))
+                if is_mp3
+                else FileIntegrityChecker.check_flac_async(str(temp_path))
+            )
+            if not self.config.verify:
+                if is_valid:
+                    return
+                raise FileIntegrityError("Downloaded file failed integrity check.")
+            damage = "not an audio file"
+            if is_valid:
+                damage = await self._find_damage(temp_path, is_mp3)
+            if not damage:
+                return
+            if is_last:
+                raise FileIntegrityError(f"The downloaded file is damaged: {damage}.")
+            log.warning(
+                f"  [yellow]⚠ {display_title} arrived damaged ({damage}). "
+                "Downloading it again.[/yellow]"
+            )
+            url = (await refresh_url() if refresh_url else None) or url
+
     async def _warn_if_short(
         self, path: Path, is_mp3: bool, track_meta: dict[str, Any], display_title: str
     ) -> None:
@@ -207,11 +278,14 @@ class TrackProcessor:
         actual = await asyncio.to_thread(
             FileIntegrityChecker.get_duration, str(path), is_mp3
         )
-        if listed - actual > 5:
-            log.warning(
-                f"  [yellow]⚠ {display_title} is {actual:.0f}s long, but Qobuz "
-                f"lists {listed}s.[/yellow]"
-            )
+        if self.config.verify and listed and abs(listed - actual) > 2:
+            self.stats.length_differs += 1
+        elif listed - actual <= 5:
+            return
+        log.warning(
+            f"  [yellow]⚠ {display_title} is {actual:.0f}s long, but Qobuz "
+            f"lists {listed}s.[/yellow]"
+        )
 
     async def process_track(
         self,
@@ -354,6 +428,10 @@ class TrackProcessor:
             )
             return None
         if path_is_file:
+            if self.config.verify and not await self._verify_existing(
+                final_path, is_mp3, track_meta, track_display_title
+            ):
+                return None
             self.stats.tracks_skipped_exists += 1
             self.progress_manager.increment_skipped()
             log.info(
@@ -391,9 +469,11 @@ class TrackProcessor:
         )
 
         try:
-            await self._download_audio(
+            await self._download_checked_audio(
                 track_url,
                 temp_path,
+                is_mp3,
+                track_display_title,
                 refresh_url,
                 total_size_estimate=size_estimate,
                 stats=self.stats,
@@ -402,15 +482,6 @@ class TrackProcessor:
                 max_workers=self.config.max_workers,
             )
 
-            # Check before the file gets its final name: a bad file left there would
-            # be skipped as "already exists" on the next run.
-            is_valid = await (
-                FileIntegrityChecker.check_mp3_async(str(temp_path))
-                if is_mp3
-                else FileIntegrityChecker.check_flac_async(str(temp_path))
-            )
-            if not is_valid:
-                raise FileIntegrityError("Downloaded file failed integrity check.")
             await self._warn_if_short(
                 temp_path, is_mp3, track_meta, track_display_title
             )

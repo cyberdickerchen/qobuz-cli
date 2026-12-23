@@ -456,3 +456,6 @@ class QobuzAPIClient:
 
     async def search_tracks(self, query: str, limit: int = 50) -> dict[str, Any]:
         return await self.api_call("track/search", query=query, limit=limit)
+
+    async def search_albums(self, query: str, limit: int = 10) -> dict[str, Any]:
+        return await self.api_call("album/search", query=query, limit=limit)

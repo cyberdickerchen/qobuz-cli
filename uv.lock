@@ -764,7 +764,7 @@ wheels = [
 
 [[package]]
 name = "qobuz-cli-fork"
-version = "0.0.5+fork.5"
+version = "0.0.5+fork.8"
 source = { editable = "." }
 dependencies = [
     { name = "aiofiles" },

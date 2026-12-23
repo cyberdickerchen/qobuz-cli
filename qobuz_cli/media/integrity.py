@@ -4,6 +4,9 @@ Provides methods for checking the integrity of downloaded media files.
 
 import asyncio
 import logging
+import re
+import shutil
+from contextlib import suppress
 from pathlib import Path
 
 from mutagen import MutagenError
@@ -11,11 +14,81 @@ from mutagen.flac import FLAC, FLACNoHeaderError
 from mutagen.id3 import ID3
 from mutagen.mp3 import MP3, HeaderNotFoundError
 
+from qobuz_cli.exceptions import QobuzCliError
+
 log = logging.getLogger(__name__)
 
 
 class FileIntegrityChecker:
     """A collection of static methods for validating media file integrity."""
+
+    @staticmethod
+    def can_verify() -> bool:
+        """Verifying needs ffmpeg."""
+        return shutil.which("ffmpeg") is not None
+
+    @staticmethod
+    async def find_damage(filepath: str, is_mp3: bool) -> str | None:
+        """
+        Decodes the whole file and compares its length with the one it states. FLAC
+        has a checksum per frame: damaged frames are dropped here, so there every
+        changed bit shows as missing samples. A checksum of the whole audio (MD5) is
+        compared as well, if the file has one; files from Qobuz usually don't.
+
+        Returns:
+            A description of what is wrong, or None if the file is sound.
+
+        Raises:
+            QobuzCliError: If ffmpeg was stopped before it could tell.
+        """
+        try:
+            audio = await asyncio.to_thread(MP3 if is_mp3 else FLAC, filepath)
+        except (MutagenError, OSError):
+            return "it can't be read"
+        # The MD5 is taken over samples of the original size; Qobuz uses no other
+        # sizes than these.
+        bits = 16 if is_mp3 else audio.info.bits_per_sample
+        expected_md5 = getattr(audio.info, "md5_signature", 0)
+        if bits not in {16, 24}:
+            bits, expected_md5 = 16, 0
+
+        # Where samples can't be counted exactly, the first error has to end it. For
+        # other files that would be too strict: data after the audio is harmless.
+        is_exact = not is_mp3 and audio.info.length > 0
+        process = await asyncio.create_subprocess_exec(
+            *("ffmpeg", "-nostdin", "-v", "error", "-nostats", "-progress", "pipe:2"),
+            *(() if is_exact else ("-xerror",)),
+            *("-err_detect:a", "crccheck+explode", "-i", f"file:{filepath}"),
+            # Counted from the samples, as timestamps would hide missing frames.
+            *("-map", "0:a:0", "-af", "asetpts=N/SR/TB"),
+            *("-c:a", f"pcm_s{bits}le", "-f", "md5", "-"),
+            stdin=asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        try:
+            output, progress = await process.communicate()
+        finally:
+            if process.returncode is None:  # interrupted
+                with suppress(ProcessLookupError):
+                    process.kill()
+                await process.wait()
+
+        if process.returncode < 0:
+            raise QobuzCliError("ffmpeg was stopped while checking the file")
+        if process.returncode and not is_exact:
+            return "it has errors, or other data after the audio"
+        # Both names mean microseconds; the second is that of older versions.
+        decoded = re.findall(rb"^out_time_(?:us|ms)=(\d+)", progress, re.MULTILINE)
+        seconds = int(decoded[-1]) / 1_000_000 if decoded else 0
+        # The stated length of an MP3 includes a little padding.
+        missing = audio.info.length - seconds
+        if missing > (0.0001 if is_exact else 0.3):
+            return f"{missing:.2f} of {audio.info.length:.0f} seconds are missing"
+        md5 = output.decode().strip().rpartition("=")[2]
+        if expected_md5 and int(md5, 16) != expected_md5:
+            return "its checksum is wrong"
+        return None
 
     @staticmethod
     def read_barcode(filepath: str) -> str | None:

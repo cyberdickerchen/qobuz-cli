@@ -8,6 +8,8 @@ from typing import Any, Self
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from qobuz_cli.utils.formatting import parse_pause
+
 # Maps user-friendly codes to API codes and provides metadata
 QUALITY_MAP = {
     # User code -> API code
@@ -100,6 +102,8 @@ class DownloadConfig(BaseModel):
     no_fallback: bool = False
     dry_run: bool = False
     download_archive: bool = False
+    verify: bool = False
+    pause: str = ""  # between albums, e.g. "10m" or "5-15m"
 
     # Tagging and File Options
     embed_art: bool = False
@@ -133,6 +137,12 @@ class DownloadConfig(BaseModel):
             raise ValueError(
                 f"lyrics_mode must be one of {sorted(allowed)}, got '{value}'"
             )
+        return value
+
+    @field_validator("pause")
+    @classmethod
+    def _validate_pause(cls, value: str) -> str:
+        parse_pause(value)
         return value
 
     @field_validator("quality")

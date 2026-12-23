@@ -1,5 +1,7 @@
 # qobuz-cli
 
+> Maintained fork of [HongYue1/qobuz-cli](https://github.com/HongYue1/qobuz-cli) with fixes and a few additions, see [About this fork](#about-this-fork).
+
 A fast, concurrent command-line music downloader for Qobuz.
 
 <img width="2233" height="1226" alt="Screenshot_2025-10-31_15-46-06" src="https://github.com/user-attachments/assets/8de1e460-76ed-4301-a4c2-88f472eb5106" />
@@ -21,6 +23,8 @@ A fast, concurrent command-line music downloader for Qobuz.
 - Optional ReplayGain tags (track gain and peak) from Qobuz.
 - A local archive that records downloaded tracks so they are not fetched again.
 - Path templating for full control over folder and file names, including conditional logic.
+- Optional full check of every file (`--verify`), and pauses between albums (`--pause`).
+- Album search and album details without downloading (`qcli search`, `qcli info`).
 - A `--dry-run` mode, plus reading URL lists from files or standard input.
 
 ## About this fork
@@ -31,7 +35,7 @@ A maintained copy of [HongYue1/qobuz-cli](https://github.com/HongYue1/qobuz-cli)
 - The auth token is sent as a header, so it no longer appears in error messages and logs. The config file is made readable by its owner only.
 - Files that Qobuz marks as 30-second previews are refused instead of being saved as full tracks. A file whose length is clearly below the listed one gives a warning.
 - Two tracks of a run never write to the same file; a clash is reported as failed. So is an album whose folder already holds another edition (told by its barcode); add the new placeholder `{album_id}` to the output template to keep both. A track requested twice is downloaded once.
-- Broken or interrupted downloads (audio, cover, booklet) are not saved under their final name, where later runs would skip them. The audio itself is not decoded to check it.
+- Broken or interrupted downloads (audio, cover, booklet) are not saved under their final name, where later runs would skip them. The audio itself is only decoded to check it if you use `--verify`.
 - Large box sets no longer fail when Qobuz answers slowly, and an outage of up to about 10 minutes is waited out. If Qobuz or its download server answers nothing for longer than that, the rest of the queue fails at once.
 - Download links are requested when a track's turn comes, because they expire after an hour. Large box sets used to run into that. If a download keeps failing, it is tried again with a fresh link.
 - In folder and file names, `{album}` includes the edition (e.g. "Deluxe Edition") when Qobuz lists one. Albums downloaded earlier without it are therefore downloaded again into a new folder, unless you use `--archive`. The album tag is unchanged.
@@ -46,6 +50,12 @@ A maintained copy of [HongYue1/qobuz-cli](https://github.com/HongYue1/qobuz-cli)
 - One unavailable album no longer stops an artist or label download.
 - `--smart` keeps works apart that differ by number, volume or key (Symphony No. 5 and No. 6, Vol. 1 and Vol. 2). It goes by the requested artist, no longer by the credit of the first album listed. It still compares titles, so check the result for classical artists.
 - Names too long for the file system are shortened, and empty metadata fields no longer cause failures.
+
+New in this fork:
+
+- `qcli download --verify` decodes every file completely (with ffmpeg) and checks that nothing is missing. In FLAC files it also checks the checksum of every frame, so any changed bit in the audio is noticed; MP3 has none, so only larger damage shows. A damaged download is fetched once more; a damaged file from an earlier run is reported, not deleted. Files that differ by more than 2 seconds from the length Qobuz lists are mentioned.
+- `qcli download --pause 5-15m` handles one album at a time and waits a random time between them.
+- `qcli search` and `qcli info` show the label, year, best quality and track count of albums.
 
 ## Installation
 
@@ -158,6 +168,26 @@ echo "https://play.qobuz.com/album/abc123def456" | qcli download --stdin
 qcli download --booklet-only https://play.qobuz.com/album/abc123def456
 ```
 
+### Finding the right album
+
+```bash
+# Search for albums; shows label, year, best quality and link
+qcli search Rilling Bach cantatas
+
+# Compare albums or editions before downloading (label, quality, booklet, barcode)
+qcli info https://play.qobuz.com/album/0093624949091 https://play.qobuz.com/album/0093624949107
+```
+
+### Long lists
+
+```bash
+# One album at a time with a random pause of 5 to 15 minutes, every file checked.
+# Stop it with Ctrl+C at any time; the same command continues where it left off.
+qcli download --archive --verify --pause 5-15m urls.txt
+```
+
+With `--pause`, single tracks and playlists count like albums. There is no pause after something that was already there. There is one after failed downloads, which gives the server time to recover. `--verify` checks new and existing files, but not tracks that are skipped because of the archive. `verify = true` and `pause = 5-15m` can also be set in `config.ini`.
+
 ### Customizing your downloads
 
 ```bash
@@ -221,8 +251,13 @@ qcli download --dry-run https://play.qobuz.com/artist/456789
   - `--no-fallback`: Skip a track if the requested quality is unavailable instead of downgrading.
   - `--no-m3u`: Do not create a `.m3u` file when downloading a playlist.
   - `--archive / --no-archive`: Enable or disable the download archive.
+  - `--verify / --no-verify`: Decode every file completely to check it (needs ffmpeg).
+  - `--pause`: Wait between albums (`10m`), or for a random time in a range (`5-15m`).
   - `--dry-run`: Simulate the download without writing files.
   - `--stdin`: Read URLs from standard input.
+- `qcli search <WORDS...>`: Search for albums.
+  - `-n, --limit`: Number of albums to show (default 10).
+- `qcli info <URLS...>`: Show the details of albums.
 - `qcli validate`: Check that the current configuration is valid and can be loaded.
 - `qcli stats`: Show archive statistics, such as total tracks and top artists.
 - `qcli vacuum`: Optimize the archive database file.

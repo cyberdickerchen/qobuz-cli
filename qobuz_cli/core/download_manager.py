@@ -5,7 +5,9 @@ The main logic for handling URLs, fetching metadata, and managing the download q
 import asyncio
 import json
 import logging
+import random
 import time
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -30,7 +32,9 @@ from qobuz_cli.utils.discography import smart_discography_filter
 from qobuz_cli.utils.formatting import (
     describe_error,
     extract_artist_name,
+    format_duration,
     get_track_title,
+    parse_pause,
 )
 from qobuz_cli.utils.path import create_dir, parse_qobuz_url, safe_dir_name
 from qobuz_cli.utils.playlist import generate_m3u
@@ -76,6 +80,8 @@ class DownloadManager:
         self._processed_album_ids = set()
         self._processed_playlist_ids = set()
         self._processed_ids_lock = asyncio.Lock()  # Lock for processed sets
+        self._pause = parse_pause(config.pause)
+        self._fetches_at_last_pause = 0
 
     @property
     def _uses_archive(self) -> bool:
@@ -149,18 +155,37 @@ class DownloadManager:
 
             self.track_processor.progress_manager.initialize_session(total_tracks=None)
 
-            tasks = [self._process_url(url) for url in unique_urls]
-            await asyncio.gather(*tasks)
+            if self._pause[1]:
+                for url in unique_urls:
+                    await self._process_url(url)
+            else:
+                await asyncio.gather(*(self._process_url(url) for url in unique_urls))
         finally:
             await self.cache.stop_background_cleanup()
 
+    async def _pause_between_items(self) -> None:
+        """
+        Waits before an album, playlist or single track (--pause), but only if
+        something was fetched since the last pause. A list that is continued later
+        so passes quickly over what is there already.
+        """
+        if self.config.dry_run or not self._pause[1]:
+            return
+        if self.stats.fetches == self._fetches_at_last_pause:
+            return
+        self._fetches_at_last_pause = self.stats.fetches
+        seconds = random.uniform(*self._pause)  # noqa: S311
+        resume_at = datetime.now().astimezone() + timedelta(seconds=seconds)
+        self.track_processor.progress_manager.log_message(
+            f"\n[dim]⏸ Pausing for {format_duration(seconds)}, until "
+            f"{resume_at:%H:%M:%S}.[/dim]"
+        )
+        await asyncio.sleep(seconds)
+        self.stats.paused_seconds += seconds
+
     async def _process_url(self, url: str):
         """Routes a single URL to the appropriate handler."""
-        if "last.fm" in url:
-            await self._process_lastfm_playlist(url)
-            return
-
-        url_info = parse_qobuz_url(url)
+        url_info = ("lastfm", url) if "last.fm" in url else parse_qobuz_url(url)
         if not url_info:
             self.stats.items_failed += 1
             log.error(f"[red]Invalid or unsupported URL: {escape(url)}[/red]")
@@ -169,6 +194,7 @@ class DownloadManager:
         url_type, item_id = url_info
 
         handlers = {
+            "lastfm": self._process_lastfm_playlist,
             "album": self._process_album,
             "track": self._process_track,
             "artist": self._process_artist,
@@ -304,6 +330,7 @@ class DownloadManager:
                 )
                 return
             self._processed_album_ids.add(album_id)
+        await self._pause_between_items()
 
         self.stats.albums_processed.add(f"album_{album_id}")
         is_linked = output_dir_override is None
@@ -396,6 +423,7 @@ class DownloadManager:
 
     async def _process_track(self, track_id: str):
         """Downloads a single track."""
+        await self._pause_between_items()
         self.track_processor.progress_manager.add_to_total(1)
         cache_key = f"track_meta_v2_{track_id}"
         if self.cache and (cached_meta := self.cache.get(cache_key)):
@@ -495,6 +523,7 @@ class DownloadManager:
             if playlist_id in self._processed_playlist_ids and not lastfm_title:
                 return
             self._processed_playlist_ids.add(playlist_id)
+        await self._pause_between_items()
 
         playlist_name, playlist_dir, all_tracks = None, None, []
 
