@@ -172,7 +172,7 @@ qcli download --booklet-only https://play.qobuz.com/album/abc123def456
 
 ```bash
 # Search for albums; shows label, year, best quality and link
-qcli search Rilling Bach cantatas
+qcli search Miles Davis Kind of Blue
 
 # Compare albums or editions before downloading (label, quality, booklet, barcode)
 qcli info https://play.qobuz.com/album/0093624949091 https://play.qobuz.com/album/0093624949107
